@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Rigol-DS8000-R"
-version = "1.0.0"
+version = "1.0.1"
 description = "Rigol DS8000-R / DS8034-R SCPI control and command verification"
 readme = "README.md"
 requires-python = ">=3.8"

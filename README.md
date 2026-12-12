@@ -1,7 +1,7 @@
 # Rigol-DS8000-R Python Driver and Test Suite
 
 **Creator:** Jeff Michaelis  
-**Version:** 1.0.0  
+**Version:** 1.0.1  
 **Programming reference:** *RIGOL DS8000-R Series Digital Oscilloscope Programming Guide*, publication PGA27101-1110, November 2020.  
 **Models:** DS8034-R (350 MHz), DS8104-R (1 GHz), DS8204-R (2 GHz). All have four analog channels; an arbitrary waveform generator channel is optional.
 
@@ -65,7 +65,7 @@ If `py -3.8` is unavailable, use the correct installed `python.exe` directly. A 
 To install a **wheel file** from the included `dist` directory (if one was built):
 
 ```powershell
-python -m pip install dist/rigol_ds8000_r-1.0.0-py3-none-any.whl
+python -m pip install dist/rigol_ds8000_r-1.0.1-py3-none-any.whl
 ```
 
 To import in another Python file:
@@ -1133,3 +1133,17 @@ rigol_ds8000r_pkg/
 **Creator:** Jeff Michaelis. Attribution is retained in source-code comments and this README; installable distribution metadata uses the project name only.
 
 **License:** MIT for the authored Python package. The Rigol user-supplied programming guide is a separate manufacturer publication and is not included in this distribution.
+
+### Existing instrument errors and the smoke test
+
+Version 1.0.1 separates **pre-existing errors** in the instrument's SCPI error
+queue from errors caused by individual smoke-test commands. At test startup
+all queued errors are read and reported as `SKIP: pre-test SCPI error queue`,
+not as a `*IDN?` failure. Reading the SCPI queue consumes its contents; it does
+not reset scope settings. An error appearing immediately **after** a tested
+command is still a test failure.
+
+Some DS8034-R firmware versions may return a valid VISA response without a
+newline terminator; PyVISA can display a ``read string doesn't end with
+termination characters`` warning even when queries succeed. This is distinct
+from a SCPI `-200` command execution error.
