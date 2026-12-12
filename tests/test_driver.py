@@ -106,3 +106,19 @@ def test_risk_flags():
     assert classification(":TRIGger:SPI:SOURce")[0]
     assert classification(":BUS1:SPI:MODE")[0]
     assert classification(":WAVeform:DATA?")[2]
+
+
+def test_smoke_does_not_misattribute_preexisting_scpi_error():
+    # The driver has already connected and identified this scope.  A saved
+    # execution error from an earlier SCPI command must not fail the *IDN? test.
+    fake = SimulatedDS8000R()
+    scope = RigolDS8000R(instrument=fake).connect()
+    fake._errors.append('-200,"Command execute failed"')
+    log = TestLog()
+    run_smoke(scope, log)
+    assert log.summary()["FAIL"] == 0
+    assert any(r["name"] == "pre-test SCPI error queue" and
+               r["status"] == "SKIP" and "-200" in r["detail"]
+               for r in log.records)
+    assert any(r["name"] == "*IDN?" and r["status"] == "PASS"
+               for r in log.records)

@@ -111,7 +111,19 @@ def _drain(scope):
 
 
 def run_smoke(scope, log):
-    """Small set of high-value, read-only checks; plus reversible readback."""
+    """Small set of high-value, read-only checks; plus reversible readback.
+
+    The instrument error queue can contain errors left by a previous user,
+    application, or command.  Querying that accumulated queue after the first
+    smoke-test command does NOT prove the first command caused the errors.
+    Snapshot and drain such entries before beginning the test, report them as
+    pre-existing, and only attribute errors generated after an individual test
+    to that test.  This reads/clears the error queue but does not reset settings.
+    """
+    previous_errors = _drain(scope)
+    if previous_errors:
+        log.add("pre-test SCPI error queue", "SKIP",
+                "Pre-existing (not attributed to *IDN?): " + "; ".join(previous_errors))
     for command in BASE_QUERY_TESTS:
         start = time.monotonic()
         try:
