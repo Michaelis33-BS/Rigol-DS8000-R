@@ -295,7 +295,10 @@ def run_error_tests(scope, log):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Rigol-DS8000-R complete SCPI inventory/test CLI")
-    parser.add_argument("--resource", help="VISA resource string, such as TCPIP0::192.168.1.50::INSTR")
+    parser.add_argument("--resource", help="LAN IP (192.168.13.102), TCPIP resource, or USB/GPIB VISA resource")
+    parser.add_argument("--transport", choices=("auto", "socket", "visa"), default="auto",
+                        help="auto prefers raw SCPI LAN port 5555, then VISA; socket forces direct TCP")
+    parser.add_argument("--port", type=int, help="Override direct SCPI TCP port (default 5555)")
     parser.add_argument("--backend", help="VISA backend, e.g. @py")
     parser.add_argument("--simulate", action="store_true", help="Run the included fake instrument offline")
     parser.add_argument("--mode", choices=("inventory", "smoke", "query", "exercise", "full"), default="smoke")
@@ -305,7 +308,7 @@ def main(argv=None):
     parser.add_argument("--all-indices", action="store_true", help="Test <n> family for n=1..4, not just n=1")
     parser.add_argument("--error-tests", action="store_true", help="Run a controlled invalid-command/error-queue check")
     parser.add_argument("--max-queries", type=int, help="Optional cap on actual instrument transactions")
-    parser.add_argument("--timeout", type=int, default=10000, help="VISA timeout in ms")
+    parser.add_argument("--timeout", type=int, default=10000, help="SCPI operation timeout in ms")
     parser.add_argument("--report", default="rigol_test_results.json", help="Output path ending .json or .csv")
     parser.add_argument("--yes", action="store_true", help="Confirm that state-changing sweep is intended")
     a = parser.parse_args(argv)
@@ -322,10 +325,12 @@ def main(argv=None):
             from .simulator import SimulatedDS8000R
             scope = RigolDS8000R(instrument=SimulatedDS8000R(),timeout=a.timeout)
         else:
-            scope = RigolDS8000R(a.resource, timeout=a.timeout, backend=a.backend)
+            scope = RigolDS8000R(a.resource, timeout=a.timeout, backend=a.backend,
+                                  transport=a.transport, port=a.port)
         try:
             scope.connect()
             print("Instrument:", scope.idn, flush=True)
+            print("Transport:", scope.transport_name, flush=True)
             if a.mode == "smoke":
                 run_smoke(scope, log)
             else:

@@ -1,0 +1,2 @@
+[console_scripts]
+rigol-ds8000r-test = rigol_ds8000r.verification:main

@@ -2,11 +2,12 @@
 # Creator: Jeff Michaelis
 from rigol_ds8000r import RigolDS8000R
 
-# Use the VISA resource for YOUR oscilloscope, not the example IP address.
-RESOURCE = "TCPIP0::192.168.1.50::INSTR"
+# Replace with your scope IP. Native raw TCP SCPI is tried first.
+RESOURCE = "192.168.13.102"
 
 with RigolDS8000R(RESOURCE, timeout=10000) as scope:
     print("Connected:", scope.idn)
+    print("SCPI transport:", scope.transport_name)
     ch1 = scope.channel(1)
     # Ordinary setter/getter methods are validated at the Python layer.
     ch1.enable(True)

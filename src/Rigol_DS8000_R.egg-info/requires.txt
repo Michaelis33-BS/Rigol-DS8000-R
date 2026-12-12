@@ -1,0 +1,10 @@
+
+[py]
+pyvisa>=1.12
+pyvisa-py>=0.5
+
+[test]
+pytest<9,>=7
+
+[visa]
+pyvisa>=1.12

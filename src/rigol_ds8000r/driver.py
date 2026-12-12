@@ -1,4 +1,4 @@
-"""PyVISA instrument driver for Rigol DS8104-R / DS8204-R / DS8034-R.
+"""SCPI instrument driver for Rigol DS8104-R / DS8204-R / DS8034-R.
 
 
 The driver has two control layers:
@@ -7,7 +7,7 @@ The driver has two control layers:
       command and optional instrument feature in the reference guide.
 
 The driver never silently resets an instrument during construction. It uses
-locks around VISA transactions so concurrent Python callers cannot interleave
+locks around SCPI transactions so concurrent Python callers cannot interleave
 writes and reads in one SCPI exchange.
 """
 # Creator: Jeff Michaelis
@@ -20,6 +20,7 @@ from typing import Optional, Tuple, List
 from .exceptions import (ConnectionError, CommandError, NotConnectedError,
                          ProtocolError, ValidationError)
 from . import catalog
+from .socket_transport import RawSCPISocket
 
 
 def _channel(number):
@@ -266,30 +267,71 @@ class Channel:
         return self._get(keyword)
 
 
+def _lan_target(resource):
+    """Parse a LAN hostname or common VISA TCPIP descriptor for raw SCPI.
+
+    Returns (host, port), or None for USB/GPIB addresses.  A bare IP address
+    uses Rigol's commonly available port 5555.  The port on a ::SOCKET
+    descriptor is explicitly honored; ::INSTR is a VXI-11 descriptor, so the
+    raw SCPI transport tries port 5555 first when transport='auto'.
+    """
+    if not isinstance(resource, str):
+        return None
+    name = resource.strip()
+    match = re.fullmatch(r"TCPIP\d*::([^:]+)::(INSTR)", name, re.I)
+    if match:
+        return match.group(1), 5555
+    match = re.fullmatch(r"TCPIP\d*::([^:]+)::(\d+)::SOCKET", name, re.I)
+    if match:
+        return match.group(1), int(match.group(2))
+    match = re.fullmatch(r"(?:scpi|tcp)://([^:/]+)(?::(\d+))?/?", name, re.I)
+    if match:
+        return match.group(1), int(match.group(2) or 5555)
+    # This accepts conventional IPv4 addresses, including the user's scope,
+    # as well as hostnames. Never interpret USB/GPIB VISA strings as LAN hosts.
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", name) and not name.upper().startswith(("USB", "GPIB")):
+        return name, 5555
+    return None
+
+
 class RigolDS8000R:
-    """Reusable connection and SCPI operations for Rigol DS8000-R instruments.
+    """Reusable SCPI control for Rigol DS8000-R instruments.
 
     Parameters
     ----------
-    resource: str
-        VISA resource e.g. 'TCPIP0::192.168.1.50::INSTR',
-        'TCPIP0::192.168.1.50::5555::SOCKET', 'USB0::...::INSTR'.
-    timeout: int
-        Timeout for a VISA operation in milliseconds (default 10000).
-    backend: str or None
-        Optional PyVISA backend string such as '@py'. Default uses installed VISA.
-    instrument: object or None
-        Inject a PyVISA-compatible session (for tests or custom transport).
-    check_errors: bool
-        After each ordinary write, drain :SYSTem:ERRor? and raise on errors.
-        Off by default for speed and compatibility during state transitions.
+    resource : str
+        Bare IPv4/hostname, 'TCPIP0::IP::INSTR', 'TCPIP0::IP::5555::SOCKET',
+        or a USB/GPIB VISA address.  The first three formats favor raw TCP.
+    timeout : int
+        Query timeout in milliseconds (default 10000).
+    backend : str or None
+        Optional PyVISA backend, e.g. '@py'; specifying one with transport='auto'
+        explicitly requests VISA for backward compatibility.
+    instrument : object or None
+        Supply a compatible injected session for tests or unusual transports.
+    check_errors : bool
+        Query :SYSTem:ERRor? after ordinary writes when True.
+    transport : 'auto' | 'socket' | 'visa'
+        'auto' (default) tries raw socket SCPI first on LAN, then falls back to
+        PyVISA/VXI-11 if the socket connection fails and PyVISA is installed.
+        'socket' requires raw TCP, with no PyVISA import.
+        'visa' uses PyVISA directly (for USB, GPIB or existing LAN setup).
+    port : int or None
+        Override the raw TCP port. Default Rigol raw SCPI port is 5555.
     """
     def __init__(self, resource=None, timeout=10000, backend=None,
-                 instrument=None, check_errors=False):
+                 instrument=None, check_errors=False, transport="auto", port=None):
         self.resource = resource
         self.timeout = int(timeout)
         self.backend = backend
         self.check_errors = bool(check_errors)
+        self.transport = str(transport).lower().strip()
+        if self.transport not in ("auto", "socket", "visa"):
+            raise ValidationError("transport must be 'auto', 'socket', or 'visa'")
+        self.port = int(port) if port is not None else None
+        if self.port is not None and not 1 <= self.port <= 65535:
+            raise ValidationError("Raw SCPI TCP port must be 1..65535")
+        self.transport_name = "injected" if instrument is not None else None
         self._session = instrument
         self._manager = None
         self._owns_session = instrument is None
@@ -300,33 +342,101 @@ class RigolDS8000R:
             self._configure_session()
 
     def _configure_session(self):
-        """Apply timeouts and terminations where supported by the transport."""
+        """Use LF for SCPI writes; allow CR/LF text replies where available."""
         try:
             self._session.timeout = self.timeout
             self._session.write_termination = "\n"
             self._session.read_termination = "\n"
         except (AttributeError, ValueError):
-            # Some injectable backends expose neither of these properties.
+            # Injected transports might not expose VISA-style properties.
             pass
 
+    def _connect_visa(self):
+        """Deferred VISA import; raw SCPI use never needs PyVISA installed."""
+        try:
+            import pyvisa
+        except ImportError as exc:
+            raise ConnectionError("VISA transport needs optional PyVISA. "
+                                  "Install with: python3 -m pip install 'Rigol-DS8000-R[visa]'") from exc
+        try:
+            self._manager = (pyvisa.ResourceManager(self.backend) if self.backend
+                             else pyvisa.ResourceManager())
+            # The public API accepts a convenient bare IP address. VISA does
+            # not: it needs a resource descriptor such as TCPIP0::IP::INSTR.
+            # In auto fallback, convert a raw SOCKET address to a VXI-11 INSTR
+            # resource as well, rather than repeatedly opening a closed port.
+            visa_resource = self.resource
+            lan = _lan_target(self.resource)
+            if lan is not None and not re.fullmatch(r"TCPIP\d*::[^:]+::INSTR",
+                                                     str(visa_resource), re.I):
+                visa_resource = "TCPIP0::{}::INSTR".format(lan[0])
+            self._session = self._manager.open_resource(visa_resource)
+            self.transport_name = "visa"
+            self._configure_session()
+        except Exception as exc:
+            self._session = None
+            if self._manager is not None:
+                try:
+                    self._manager.close()
+                finally:
+                    self._manager = None
+            raise ConnectionError("VISA open failed for {}: {}".format(self.resource, exc)) from exc
+
     def connect(self):
-        """Open a VISA session, identify the instrument, and keep it reusable."""
+        """Open the chosen transport and identify the instrument with *IDN?.
+
+        Auto mode prefers native SCPI on the Rigol raw TCP port. A failed TCP
+        connection causes a fallback to PyVISA/VXI-11, preserving connectivity
+        with DS8034-R instruments configured only for the advertised LXI
+        resource. An explicit 'socket' setting never silently falls back.
+        """
         with self._lock:
             if self._session is None:
                 if not self.resource:
-                    raise ConnectionError("A VISA resource string is required")
-                try:
-                    import pyvisa
-                    self._manager = pyvisa.ResourceManager(self.backend) if self.backend else pyvisa.ResourceManager()
-                    self._session = self._manager.open_resource(self.resource)
-                    self._configure_session()
-                except Exception as exc:
-                    self._session = None
-                    raise ConnectionError("Cannot connect to {}: {}".format(self.resource, exc)) from exc
+                    raise ConnectionError("A LAN host or instrument resource is required")
+                lan = _lan_target(self.resource)
+                raw_preferred = (self.transport == "socket" or
+                                 self.transport == "auto" and lan is not None and not self.backend)
+                socket_error = None
+                if raw_preferred:
+                    if lan is None:
+                        raise ConnectionError("Raw SCPI requires a LAN IP/hostname or TCPIP descriptor")
+                    try:
+                        self._session = RawSCPISocket(lan[0], port=self.port or lan[1],
+                                                       timeout=self.timeout)
+                        self.transport_name = "socket"
+                    except ConnectionError as exc:
+                        socket_error = exc
+                        if self.transport == "socket":
+                            raise
+                if self._session is None:
+                    if self.transport == "socket":
+                        raise socket_error
+                    try:
+                        self._connect_visa()
+                    except ConnectionError as exc:
+                        if socket_error:
+                            raise ConnectionError("Direct TCP SCPI failed ({}); VISA fallback failed ({})".format(
+                                socket_error, exc)) from exc
+                        raise
             try:
                 self._idn = self.query("*IDN?")
             except Exception as exc:
-                if self._owns_session: self.close()
+                # A socket connection that accepts TCP but doesn't speak SCPI
+                # should fall back in auto mode as well. Do NOT retry if an
+                # instrument was injected by the caller or socket was forced.
+                raw_used = self.transport_name == "socket"
+                if self._owns_session:
+                    self.close()
+                if raw_used and self.transport == "auto":
+                    try:
+                        self._connect_visa()
+                        self._idn = self.query("*IDN?")
+                        return self
+                    except Exception as secondary:
+                        self.close()
+                        raise ConnectionError("Raw socket *IDN? failed ({}); VISA fallback failed ({})".format(
+                            exc, secondary)) from secondary
                 raise ConnectionError("Connected, but *IDN? failed: {}".format(exc)) from exc
             return self
 
@@ -399,10 +509,11 @@ class RigolDS8000R:
             raise ProtocolError("Expected integer response from {}".format(command)) from exc
 
     def query_block(self, command, word=False, is_big_endian=False):
-        """Read an IEEE 488.2 definite-length binary response via PyVISA.
+        """Read an IEEE 488.2 definite-length binary SCPI response.
 
-        PyVISA's block reader consumes the ASCII #Nlength header, checks the
-        byte count, and handles the expected termination. `word=True` chooses
+        Both the direct TCP transport and optional VISA parse the ASCII
+        #Nlength header, read the precise declared byte count, and handle
+        an optional terminator. `word=True` chooses
         16-bit samples (Rigol documents high 8 bits as zero for waveform WORD).
         This also supports image and bus export data blocks. Use the
         is_big_endian argument for 16-bit data if your firmware requires it.

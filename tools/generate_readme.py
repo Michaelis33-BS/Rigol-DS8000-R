@@ -19,7 +19,7 @@ for name, variants in paths.items():
 manual_intro=r'''# Rigol-DS8000-R Python Driver and Test Suite
 
 **Creator:** __CREATOR_CREDIT__  
-**Version:** 1.0.0  
+**Version:** 1.1.0  
 **Programming reference:** *RIGOL DS8000-R Series Digital Oscilloscope Programming Guide*, publication PGA27101-1110, November 2020.  
 **Models:** DS8034-R (350 MHz), DS8104-R (1 GHz), DS8204-R (2 GHz). All have four analog channels; an arbitrary waveform generator channel is optional.
 
@@ -37,11 +37,11 @@ manual_intro=r'''# Rigol-DS8000-R Python Driver and Test Suite
 
 ## 1. Overview and scope
 
-This pip-installable package provides reusable, programmable access to the Rigol DS8000-R oscilloscopes. The library uses the **SCPI command set documented in the supplied guide** through PyVISA. The package does not require Matplotlib, NumPy, or any graphical environment. Python scripts can import a stable class and use a small, validated convenience API; advanced scripts can address **all commands** with the generic VISA/SCPI layer and a machine-readable catalog.
+This pip-installable package provides reusable, programmable access to the Rigol DS8000-R oscilloscopes. The library uses the **SCPI command set documented in the supplied guide** using direct TCP sockets first and optional VISA for USB/GPIB/VXI-11. The package does not require Matplotlib, NumPy, or any graphical environment. Python scripts can import a stable class and use a small, validated convenience API; advanced scripts can address **all commands** with the generic SCPI layer and a machine-readable catalog.
 
 **Included features:**
 
-- Connection/session management with `with` blocks, adjustable VISA timeout, configurable VISA backend, and thread locking.
+- Connection/session management with `with` blocks, adjustable SCPI timeout, direct TCP port control, optional VISA backend, and thread locking.
 - Instrument identification, direct SCPI read/write, text query, numeric query, and IEEE-488.2 binary block transfers.
 - Four analog channel objects (`coupling`, `impedance`, `scale`, `offset`, `probe`, `display`, `invert`, `vernier`, `units`, `bandwidth_limit`).
 - Acquisition sample rate/type/averaging/memory depth; horizontal scaling; edge trigger; common automatic measurements.
@@ -54,7 +54,7 @@ This pip-installable package provides reusable, programmable access to the Rigol
 
 ## 2. Installation
 
-Requirements: **Python 3.8 or newer**, Python pip, and a connection to a supported Rigol instrument. Real hardware use needs a VISA implementation: NI-VISA, Keysight VISA, or PyVISA's pure-Python backend (additional USB networking dependencies may vary by platform).
+Requirements: **Python 3.8 or newer** and pip. **Direct LAN SCPI uses only the Python standard library; PyVISA is not required.** USB, GPIB and VXI-11 fallback require an optional VISA backend.
 
 From the extracted package root:
 
@@ -63,13 +63,19 @@ python -m pip install --upgrade pip
 python -m pip install .
 ```
 
-Optional pure-Python VISA backend:
+Optional VISA support (USB, GPIB, VXI-11 fallback):
 
-```powershell
-python -m pip install ".[py]"
+```bash
+python3 -m pip install ".[visa]"
 ```
 
-Offline simulator and tests can run without a physical instrument. The Python distribution depends on `pyvisa>=1.12,<1.15`; the optional `pyvisa-py` backend is available through the `[py]` extra. Do not use `python setup.py install`; the package uses `pyproject.toml`.
+Optional pure-Python VISA backend:
+
+```bash
+python3 -m pip install ".[py]"
+```
+
+Offline simulator, direct socket driver and software tests require no external runtime dependencies. `pyvisa` is optional, installed by the `[visa]` or `[py]` extras. Do not use `python setup.py install`; the package uses `pyproject.toml`.
 
 If you have multiple Python installations, always use the specific interpreter's `python -m pip` to install and run. Examples:
 
@@ -83,7 +89,7 @@ If `py -3.8` is unavailable, use the correct installed `python.exe` directly. A 
 To install a **wheel file** from the included `dist` directory (if one was built):
 
 ```powershell
-python -m pip install dist/rigol_ds8000_r-1.0.0-py3-none-any.whl
+python3 -m pip install dist/rigol_ds8000_r-1.1.0-py3-none-any.whl
 ```
 
 To import in another Python file:
@@ -94,41 +100,63 @@ from rigol_ds8000r import RigolDS8000R, catalog
 
 ## 3. Connection setup
 
-Typical resource strings are:
+**SCPI is the command language; VISA is one possible communication layer.**
+Version 1.1.0 prefers direct SCPI over TCP for LAN. The Rigol raw socket is
+commonly available on TCP port **5555**. The DS8000-R programming guide
+confirms SCPI support but does not guarantee port 5555 on every firmware.
+When `transport="auto"` (default), failure to open/use the raw socket
+triggers a PyVISA/VXI-11 fallback **if PyVISA is installed**. This is useful
+on DS8034-R instruments that expose only the LAN VISA descriptor.
 
-| Transport | PyVISA example | Notes |
+| Connection | Python resource | Requires PyVISA? |
 |---|---|---|
-| LAN, VXI-11 | `TCPIP0::192.168.1.50::INSTR` | Recommended first choice when enabled by the instrument. Replace the IP. |
-| LAN, socket | `TCPIP0::192.168.1.50::5555::SOCKET` | **Only** when the oscilloscope advertises that socket service/port; do not assume 5555 is enabled. |
-| USB | `USB0::0x1AB1::...::INSTR` | Obtain the precise resource from `pyvisa.ResourceManager().list_resources()`. |
-| USB-GPIB adapter | `GPIB0::...::INSTR` | Requires Rigol-supported USB-GPIB converter and proper VISA support. |
+| LAN, simple IP (recommended) | `192.168.13.102` | No, if TCP 5555 responds |
+| LAN, explicit raw socket | `TCPIP0::192.168.13.102::5555::SOCKET` | No |
+| LAN, advertised instrument descriptor | `TCPIP::192.168.13.102::INSTR` | Auto tries TCP 5555, then VISA |
+| USB | `USB0::0x1AB1::...::INSTR` | Yes |
+| GPIB | `GPIB0::...::INSTR` | Yes |
 
-Check available VISA connections:
-
-```python
-import pyvisa
-rm = pyvisa.ResourceManager()             # NI-/Keysight VISA backend
-print(rm.list_resources())
-rm.close()
-
-# If configured with PyVISA-py:
-# rm = pyvisa.ResourceManager('@py')
-```
-
-The programming guide explicitly lists USB, LAN, and adapter-based GPIB. It does not guarantee that all instruments respond on arbitrary TCP port numbers. The resource string and any option licenses must match the specific instrument configuration.
-
-A basic session:
+**Force direct SCPI (never use VISA):**
 
 ```python
 from rigol_ds8000r import RigolDS8000R
 
-with RigolDS8000R("TCPIP0::192.168.1.50::INSTR", timeout=10000) as scope:
-    print(scope.idn)
-    print(scope.model)
-    print(scope.query("*IDN?"))
+with RigolDS8000R("192.168.13.102", transport="socket", port=5555,
+                   timeout=10000) as scope:
+    print(scope.idn)                         # Standard SCPI *IDN?
+    print("Transport:", scope.transport_name)  # socket
+    print(scope.query(":ACQuire:SRATe?"))
+    scope.write(":CHANnel1:DISPlay ON")
 ```
 
-For PyVISA-py use `backend="@py"`. `timeout` is in **milliseconds**. The class always sends `*IDN?` when connecting and does not change acquisition settings as part of connection. The same VISA session can be passed as `instrument=...` when a custom transport or simulator is needed.
+**Automatic socket-first, VISA fallback when installed:**
+
+```python
+with RigolDS8000R("TCPIP::192.168.13.102::INSTR") as scope:
+    print(scope.idn)
+    print(scope.transport_name)    # socket or visa
+```
+
+**Force VISA/VXI-11** (matches the working connection used by the earlier driver):
+
+```python
+with RigolDS8000R("TCPIP::192.168.13.102::INSTR",
+                   transport="visa", backend="@py") as scope:
+    print(scope.idn)
+```
+
+To see which SCPI ports respond, the Linux command `nc -vz 192.168.13.102 5555`
+checks raw-socket TCP connectivity. A successful ping does not confirm port
+5555 is open. On the user's DS8034-R, VISA/VXI-11 previously worked even
+though the scope initially reported a LAN status message; therefore a failure
+of port 5555 is **not** proof that SCPI is unavailable.
+
+`timeout` is in milliseconds. Socket text reads accept standard LF termination
+or a short idle gap after the response, accommodating devices that omit a
+newline. For very slow chunked responses, increase `text_idle_timeout` when
+creating `RawSCPISocket` directly. Binary data is length-framed with the IEEE
+`#<N><length><bytes>` header, not decoded as text. An I/O timeout closes the
+socket; create a fresh connection before retrying.
 
 ## 4. Common usage examples
 
@@ -298,6 +326,18 @@ rigol-ds8000r-test --simulate --mode smoke --error-tests --report offline_smoke.
 rigol-ds8000r-test --mode inventory --report all_commands.csv
 ```
 
+**Hardware smoke test, direct raw SCPI:**
+
+```bash
+rigol-ds8000r-test --resource 192.168.13.102 --transport socket --port 5555 --mode smoke
+```
+
+**Hardware smoke test with automatic VISA fallback:**
+
+```bash
+rigol-ds8000r-test --resource "TCPIP::192.168.13.102::INSTR" --mode smoke
+```
+
 **Query sweep** (visits every catalogue syntax; sends eligible parameterless queries; certain SCPI status queries inherently clear their status registers and are skipped without `--allow-risky`):
 
 ```powershell
@@ -322,7 +362,9 @@ Only if the instrument is isolated and intentionally being reconfigured, adding 
 
 | Option | Description |
 |---|---|
-| `--resource STRING` | VISA resource; required unless simulator/inventory |
+| `--resource STRING` | Scope IP/hostname or VISA resource; required unless simulator/inventory |
+| `--transport auto/socket/visa` | Socket-first automatic mode, forced native raw SCPI, or forced VISA |
+| `--port N` | Direct SCPI socket port, default 5555 |
 | `--backend @py` | PyVISA-py backend |
 | `--simulate` | Use included deterministic simulator, no real scope |
 | `--mode inventory` | One report entry per manual syntax; no instrument IO |
@@ -336,7 +378,7 @@ Only if the instrument is isolated and intentionally being reconfigured, adding 
 | `--all-indices` | Expand `<n>` families across values 1,2,3,4 |
 | `--error-tests` | Send invalid `:UNSUPPORTED:INVALID:COMMAND`, require nonzero SCPI error, then clear status |
 | `--max-queries N` | Limit count of actual sends/queries, with remaining entries SKIP |
-| `--timeout 10000` | VISA timeout (ms) |
+| `--timeout 10000` | SCPI I/O timeout (ms) |
 | `--report name.json` | JSON or CSV result log |
 | `--yes` | Explicit confirmation for mode `exercise`/`full` or `--allow-risky` |
 
@@ -355,11 +397,13 @@ python -m pytest -q
 
 ## 8. Complete programming-guide SCPI syntax catalogue
 
-The following is the embedded catalogue supplied in `rigol_ds8000r/command_catalog.json`, displayed in groups. It is comprehensive with respect to syntax entries extracted from the supplied November 2020 guide (1,014 SCPI forms, 563 distinct command paths). It includes the complete command spelling, placeholders, optional brackets, and page references for details such as units, accepted enumerations, dynamic ranges, or required operating mode. `Set/action` and `Query` columns refer to the **exact guide syntax**; a dash means that variant is not documented for that command path.
+The following tables cover each extracted command path, set/action syntax,
+query syntax, description and source manual page. Some commands require
+installed licenses, setup prerequisites or additional mandatory arguments.
 
-SCPI notation: `<x>` is a required argument/index to substitute, `[...]` is optional, `|` in manual parameter tables means alternatives. Capital letters in SCPI keywords indicate the permitted abbreviation; the actual commands are case-insensitive. Physical values must be given as numbers in the command's stated native units, not with a V/s/Hz suffix. See guide **Chapter 1 (pp. 1-1–1-2)** for the syntax rules.
-
-Optional interfaces may not be installed on your particular DS8034-R. Output voltage and frequency limits, measurement modes, acquisition depth, memory access, threshold boundaries, and network/file path formats should be taken from the specific manual page and confirmed with `:SYSTem:ERRor?` as required.
+SCPI notation: `<x>` denotes a required argument/index, `[...]` an optional
+section and `|` alternatives. Capital letters in the keywords show legal
+abbreviations. Use the required default units (V, s, Hz) as numbers.
 
 '''
 lines=[manual_intro]
@@ -388,6 +432,8 @@ lines.append('''## 9. Troubleshooting and boundaries
 
 **Cannot find the module (`ModuleNotFoundError`):** You may have installed the package into a different Python environment. Run `python -m pip show Rigol-DS8000-R` and `python -c "import rigol_ds8000r; print(rigol_ds8000r.__version__)"` with the *same* interpreter that executes your test scripts.
 
+**Native TCP SCPI unavailable:** Port 5555 may not respond on some firmware. Try auto/VISA fallback, after installing the optional `[py]` extra.
+
 **No VISA resources found:** Confirm Rigol LAN/USB mode, firewall settings, cabling, VISA installation, and the selected resource identifier. A `TCPIP0::address::INSTR` session generally requires the appropriate VXI-11 resource service. A socket resource is not interchangeable and usually requires device-specific termination and port selection.
 
 **VISA timeout on `:WAVeform:DATA?` or `:DISPlay:DATA?`:** Increase `timeout` in milliseconds, first capture only 1000 points, and verify that the scope has completed acquisition. RAW memory capture requires the scope to be stopped. Querying binary data as plain ASCII is incorrect; use `query_block()` or `waveform()`.
@@ -409,7 +455,8 @@ rigol_ds8000r_pkg/
 ├── pyproject.toml                 # Python packaging metadata and CLI entrypoint
 ├── src/rigol_ds8000r/
 │   ├── __init__.py
-│   ├── driver.py                   # Reusable PyVISA driver and waveform conversion
+│   ├── driver.py                   # Validated SCPI driver and waveform conversion
+│   ├── socket_transport.py         # Direct raw TCP SCPI session
 │   ├── exceptions.py               # Driver and SCPI exceptions
 │   ├── catalog.py                  # Catalog lookup helpers
 │   ├── command_catalog.json        # Complete manual syntax inventory
@@ -436,5 +483,13 @@ creator_comment = next((line for line in Path(__file__).read_text(encoding='utf-
 if not creator_comment:
     raise RuntimeError('Missing creator attribution comment')
 creator_credit = creator_comment.partition(': ')[2]
-out.write_text(''.join(lines).replace('__CREATOR_CREDIT__', creator_credit), encoding='utf-8')
+generated = ''.join(lines).replace('__CREATOR_CREDIT__', creator_credit)
+# Keep the maintained troubleshooting and release notes when regenerating the
+# lengthy SCPI appendix. The catalogue itself is always rebuilt from JSON.
+if out.exists():
+    previous = out.read_text(encoding='utf-8')
+    if '## 9. Troubleshooting and boundaries' in previous:
+        maintained_tail = previous[previous.index('## 9. Troubleshooting and boundaries'):]
+        generated = generated[:generated.index('## 9. Troubleshooting and boundaries')] + maintained_tail
+out.write_text(generated, encoding='utf-8')
 print('Created',out,'bytes',out.stat().st_size,'groups',len(subsystems),'paths',len(paths),'forms',len(records))

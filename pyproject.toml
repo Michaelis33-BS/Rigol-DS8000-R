@@ -4,16 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Rigol-DS8000-R"
-version = "1.0.1"
+version = "1.1.0"
 description = "Rigol DS8000-R / DS8034-R SCPI control and command verification"
 readme = "README.md"
 requires-python = ">=3.8"
 license = {text = "MIT"}
-keywords = ["Rigol", "DS8034-R", "oscilloscope", "SCPI", "PyVISA", "instrumentation"]
-dependencies = ["pyvisa>=1.12,<1.15"]
+keywords = ["Rigol", "DS8034-R", "oscilloscope", "SCPI", "raw TCP", "instrumentation"]
+dependencies = []
 
 [project.optional-dependencies]
-py = ["pyvisa-py>=0.5,<0.8"]
+visa = ["pyvisa>=1.12"]
+py = ["pyvisa>=1.12", "pyvisa-py>=0.5"]
 test = ["pytest>=7,<9"]
 
 [project.scripts]
